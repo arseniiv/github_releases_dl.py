@@ -45,6 +45,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache, cached_property
+import inspect
 from os import fspath, startfile
 from pathlib import Path
 import re
@@ -68,9 +69,8 @@ DL_CHUNK_SIZE: Final[int] = 256 * 1024  # 256 KiB
 
 @cache
 def _get_script_filepath() -> Path:
-    from inspect import currentframe, getframeinfo
-    assert (cur_frame := currentframe())
-    return Path(getframeinfo(cur_frame).filename).resolve()
+    assert (cur_frame := inspect.currentframe())
+    return Path(inspect.getframeinfo(cur_frame).filename).resolve()
 
 def get_script_dir() -> Path:
     return _get_script_filepath().parent
@@ -410,10 +410,14 @@ def main() -> None:
         return
 
     download_folders: set[str] = set()
+    bad_matches = False
     print()
     for group in picked_groups:
         for repo in group.repos:
-            if todo_refactor_process_repo(work, group, repo, AUTO):
+            repo_result = todo_refactor_process_repo(work, group, repo, AUTO)
+            if not repo_result.every_asset_matched_once:
+                bad_matches = True
+            if repo_result.downloaded:
                 download_folders.add(group.folder)
             print()
 
@@ -421,6 +425,9 @@ def main() -> None:
         print('Opening download folders...')
         for folder in download_folders:
             startfile(config.downloads_root / folder)
+
+    if bad_matches and AUTO:
+        input('\nTHERE WERE BAD ASSET MATCHES.\nPress Enter to close.')
 
 
 def pick_groups(config: Config) -> tuple[GroupSpec, ...]:
@@ -443,13 +450,20 @@ def pick_groups(config: Config) -> tuple[GroupSpec, ...]:
     return tuple(g for g in config.groups if g.id in frozenset(id_list))
 
 
+@dataclass(kw_only=True)
+class RepoResult:
+    downloaded: bool = False
+    every_asset_matched_once: bool = True
+
+
 def todo_refactor_process_repo(work: Work, group: GroupSpec, repo: RepoSpec,
-                               auto_mode: bool) -> bool:
+                               auto_mode: bool) -> RepoResult:
+    result = RepoResult()
     print(f'******* {repo.author} / {repo.name}')
     releases = work.releases(repo)
     if not releases:
         print('  no newer releases found!')
-        return False
+        return result
     print(f'  newer releases: {len(releases)}')
 
     for rel_idx, rel in enumerate(releases, start=1):
@@ -470,11 +484,13 @@ def todo_refactor_process_repo(work: Work, group: GroupSpec, repo: RepoSpec,
                 print(f'\n        [{asset_idx}] "{assets[0].name}"')
                 asset_idx += 1
             elif len(assets) > 1:
+                result.every_asset_matched_once = False
                 print(' COLLISION')
                 for asset_name in assets:
                     print(f'        [{asset_idx}] "{asset_name.name}"')
                     asset_idx += 1
             else:
+                result.every_asset_matched_once = False
                 print(' NOTHING')
 
         if rel_idx != len(releases):
@@ -492,9 +508,10 @@ def todo_refactor_process_repo(work: Work, group: GroupSpec, repo: RepoSpec,
         rel_idx = input_int('Choose a release index to download and remember? [or N] ',
                             range(1, len(releases) + 1), allow_n=True)
         if rel_idx is None:
-            return False
+            return result
         rel = releases[rel_idx - 1]
-    work.mark_release(rel)
+    #work.mark_release(rel)
+    # ^ 2026-10-14 moved this below: if there was no downloading of a newer release in auto mode, it shouldn't be checked as visited!
 
     if all(len(asset_group) <= 1 for asset_group in rel.matched_assets.values()):
         if not auto_mode:
@@ -508,15 +525,18 @@ def todo_refactor_process_repo(work: Work, group: GroupSpec, repo: RepoSpec,
     else:
         dl_assets = ask_for_assets(rel)
     if not dl_assets:
-        return False
+        return result
 
     DL_FOLDER: Final = work.settings.config.downloads_root / group.folder
     DL_FOLDER.mkdir(exist_ok=True)
-    downloaded_anything: bool = False
     for asset in dl_assets:
         if download_asset(asset, work, DL_FOLDER):
-            downloaded_anything = True
-    return downloaded_anything
+            result.downloaded = True
+
+    if result.downloaded:
+        work.mark_release(rel)
+
+    return result
 
 
 def ask_for_assets(rel: ReleaseData) -> list[GitReleaseAsset]:
